@@ -15,8 +15,8 @@
       "etfs_prefix": "00",
       "costs": {
         "fee_rate": 0.001425,
-        "fee_discount": 0.6,
-        "min_fee": 20,
+        "fee_discount": 0.28,
+        "min_fee": 1,
         "sell_tax_stock": 0.003,
         "sell_tax_etf": 0.001,
         "price_limit": 0.10,

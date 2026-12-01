@@ -144,6 +144,7 @@
     <button data-tab="total">累積績效</button>
     <button data-tab="hold">持倉</button>
     <button data-tab="my">我的模擬倉</button>
+    <button data-tab="auto">自動倉</button>
   </nav>
 
   <div data-page="ai">
@@ -234,6 +235,20 @@
     </section>
 
     <section class="card">
+      <h2>入金／出金</h2>
+      <div class="form">
+        <label>金額<input id="c_amt" type="number" min="0" step="1000" inputmode="numeric"></label>
+        <label>日期<input id="c_date" type="date"></label>
+      </div>
+      <div class="row" style="margin:10px 0 0">
+        <button class="btn" id="c_in">入金</button>
+        <button class="chip" id="c_out">出金</button>
+        <span class="muted" id="c_msg"></span>
+      </div>
+      <div class="scroll" style="margin-top:8px"><table id="myflows"></table></div>
+    </section>
+
+    <section class="card">
       <h2>下單</h2>
       <div class="form">
         <label>股票<input id="f_sym" list="symlist" placeholder="代號或名稱，例如 2330" autocomplete="off"></label>
@@ -269,6 +284,24 @@
     </section>
   </div>
 
+  <div data-page="auto">
+    <section class="card">
+      <h2>新增自動倉</h2>
+      <div class="form">
+        <label>策略<select id="a_key"></select></label>
+        <label>金額<input id="a_amt" type="number" min="0" step="1000" inputmode="numeric"></label>
+        <label>開始日期<input id="a_date" type="date"></label>
+      </div>
+      <div class="row" style="margin:10px 0 0"><button class="btn" id="a_add">建立</button> <span class="muted" id="a_msg"></span></div>
+      <p class="note">依策略每日淨值換算：入金當天按前一日收盤淨值換成單位數，之後跟著策略自動運作。</p>
+    </section>
+    <div id="autolist"></div>
+    <div class="row">
+      <button class="chip" id="a_export">匯出備份</button>
+      <label class="chip" style="cursor:pointer">匯入備份<input type="file" id="a_import" accept=".json" hidden></label>
+    </div>
+  </div>
+
   <p class="note keep">模擬結果，非投資建議。</p>
 </main>
 
@@ -283,7 +316,7 @@ const color = k => k === "benchmark" ? "var(--bench)" : `var(--s${(SLOT[k] || 0)
 const keyCls = k => k === "benchmark" ? "dash" : (SLOT[k] || 0) >= 8 ? "dot" : "";
 const dashArr = k => k === "benchmark" ? 'stroke-dasharray="5 4"' : (SLOT[k] || 0) >= 8 ? 'stroke-dasharray="1.5 3" stroke-linecap="round"' : "";
 const RANGES = [["全部", null], ["1年", 365], ["3個月", 91], ["1個月", 31], ["1週", 7]];
-const TABS = ["ai", "week", "next", "total", "hold", "my"];
+const TABS = ["ai", "week", "next", "total", "hold", "my", "auto"];
 let state = { market: Object.keys(DATA)[0], range: null, shown: {}, week: null, wn: 12, sizing: "equal",
               tab: TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "ai" };
 document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => {
@@ -332,6 +365,7 @@ function render() {
   drawRegime(d);
   drawFollow(d);
   if (state.tab === "my") drawMy(d);
+  if (state.tab === "auto") drawAuto(d);
   drawAnalysis(d);
   $("copybrief").style.display = d.ai_brief ? "" : "none";
   if (!state.shown[state.market]) state.shown[state.market] = defaultShown(d);
@@ -629,9 +663,19 @@ function drawRegime(d) {
 
 // ───────────── 我的模擬倉（存在瀏覽器 localStorage） ─────────────
 const myKey = mk => `stocksim_my_${mk}`;
+// 舊格式（cash0 起始資金）轉成入金紀錄：有交易才保留，日期用第一筆交易日
+function myNorm(mk, v) {
+  if (!v || !Array.isArray(v.trades)) return null;
+  if (!Array.isArray(v.flows)) {
+    const first = [...v.trades].sort((a, b) => a.date.localeCompare(b.date))[0];
+    v.flows = first && v.cash0 > 0 ? [{ id: 1, date: first.date, amt: +v.cash0 }] : [];
+  }
+  delete v.cash0;
+  return v;
+}
 function myLoad(mk) {
-  try { const v = JSON.parse(localStorage.getItem(myKey(mk)) || "null"); if (v && Array.isArray(v.trades)) return v; } catch (e) {}
-  return { cash0: DATA[mk].initial_cash, trades: [] };
+  try { const v = myNorm(mk, JSON.parse(localStorage.getItem(myKey(mk)) || "null")); if (v) return v; } catch (e) {}
+  return { flows: [], trades: [] };
 }
 function mySave(mk, v) { try { localStorage.setItem(myKey(mk), JSON.stringify(v)); return true; } catch (e) { return false; } }
 
@@ -645,7 +689,8 @@ function myCost(d, sym, side, qty, px) {
 
 function myBook(d, my) {
   const pos = {}, q = d.quotes || {};
-  let cash = my.cash0, realized = 0, fees = 0;
+  const invested = my.flows.reduce((a, f) => a + f.amt, 0);
+  let cash = invested, realized = 0, fees = 0;
   const trades = [...my.trades].sort((a, b) => a.date.localeCompare(b.date) || a.id - b.id);
   for (const t of trades) {
     const p = pos[t.sym] || (pos[t.sym] = { qty: 0, cost: 0 });
@@ -662,7 +707,8 @@ function myBook(d, my) {
     return { sym, qty: p.qty, avg: p.cost / p.qty, now, value: p.qty * now, pnl: p.qty * now - p.cost, pct: (p.qty * now / p.cost - 1) * 100 };
   });
   const mv = holds.reduce((a, h) => a + h.value, 0);
-  return { cash, holds, mv, total: cash + mv, realized, fees, first: trades[0]?.date };
+  const first = [trades[0]?.date, ...my.flows.map(f => f.date)].filter(Boolean).sort()[0];
+  return { cash, holds, mv, total: cash + mv, realized, fees, invested, first };
 }
 
 function symFromInput(d, v) {
@@ -689,17 +735,39 @@ function drawMy(d) {
     const bs = d.strategies.find(s => s.key === "benchmark"), i0 = d.dates.findIndex(x => x >= b.first);
     if (bs && i0 >= 0) bench = fmtPct((bs.equity[bs.equity.length - 1] / bs.equity[Math.max(0, i0 - 1)] - 1) * 100);
   }
-  const ret = (b.total / my.cash0 - 1) * 100;
+  const pnl = b.total - b.invested, ret = b.invested > 0 ? pnl / b.invested * 100 : null;
   $("mysum").innerHTML = `
-    <div><small>起始資金（${cur}）</small><input id="my_cash0" type="number" value="${my.cash0}" min="0" step="1000"></div>
+    <div><small>投入本金（${cur}）</small><b>${fmtNum(Math.round(b.invested))}</b></div>
     <div><small>總資產</small><b>${fmtNum(Math.round(b.total))}</b></div>
-    <div><small>總報酬</small><b>${fmtPct(ret)}</b></div>
+    <div><small>損益</small><b><span class="${pnl > 0 ? "pos" : pnl < 0 ? "neg" : ""}">${fmtMoney(pnl)}</span></b></div>
+    <div><small>報酬率</small><b>${fmtPct(ret)}</b></div>
     <div><small>同期大盤</small><b>${bench}</b></div>
     <div><small>現金</small><b>${fmtNum(Math.round(b.cash))}</b></div>
     <div><small>持股市值</small><b>${fmtNum(Math.round(b.mv))}</b></div>
     <div><small>已實現損益</small><b><span class="${b.realized > 0 ? "pos" : b.realized < 0 ? "neg" : ""}">${fmtMoney(b.realized)}</span></b></div>
     <div><small>手續費＋稅</small><b>${fmtNum(Math.round(b.fees))}</b></div>`;
-  $("my_cash0").onchange = e => { my.cash0 = Math.max(0, +e.target.value || 0); mySave(mk, my); drawMy(d); };
+
+  // 入金／出金
+  if (myInit.flow !== mk) { $("c_date").value = todayStr(); $("c_amt").value = ""; myInit.flow = mk; }
+  const addFlow = sign => {
+    const amt = Math.round(+$("c_amt").value || 0), msg = $("c_msg");
+    if (amt <= 0) { msg.textContent = "請填金額"; return; }
+    if (sign < 0 && amt > b.cash) { msg.textContent = `現金不足（目前 ${fmtNum(Math.round(b.cash))}）`; return; }
+    my.flows.push({ id: Date.now(), date: $("c_date").value || d.last_date, amt: sign * amt });
+    msg.textContent = mySave(mk, my) ? (sign > 0 ? "已入金 ✓" : "已出金 ✓") : "這個瀏覽器無法儲存資料";
+    $("c_amt").value = ""; drawMy(d);
+  };
+  $("c_in").onclick = () => addFlow(1);
+  $("c_out").onclick = () => addFlow(-1);
+  const fl = [...my.flows].sort((a, b2) => b2.date.localeCompare(a.date) || b2.id - a.id);
+  $("myflows").innerHTML = fl.length ? `<tr><th>日期</th><th>類型</th><th>金額</th><th></th></tr>` +
+    fl.map(f => `<tr><td>${f.date}</td><td>${f.amt > 0 ? "入金" : "出金"}</td><td>${fmtNum(Math.abs(f.amt))}</td>
+      <td><button class="linkbtn" data-fdel="${f.id}">刪除</button></td></tr>`).join("")
+    : '<tr><td class="muted">尚未入金</td></tr>';
+  $("myflows").querySelectorAll("[data-fdel]").forEach(x => x.onclick = () => {
+    if (!confirm("刪除這筆入金／出金？")) return;
+    my.flows = my.flows.filter(f => f.id !== +x.dataset.fdel); mySave(mk, my); drawMy(d);
+  });
 
   $("myhold").innerHTML = b.holds.length ? `<tr><th>股票</th><th>股數</th><th>均價</th><th>現價</th><th>市值</th><th>損益</th><th>報酬</th><th></th></tr>` +
     b.holds.map(h => `<tr><td>${symLabel(d, h.sym)}</td><td>${fmtNum(h.qty)}</td><td>${fmtNum(+h.avg.toFixed(2))}</td><td>${fmtNum(h.now)}</td>
@@ -765,12 +833,164 @@ function drawMy(d) {
     a.download = `我的模擬倉_${d.name}_${d.last_date}.json`; a.click();
   };
   $("my_import").onchange = async e => {
-    try { const v = JSON.parse(await e.target.files[0].text()); if (!Array.isArray(v.trades)) throw 0;
-      if (confirm(`匯入 ${v.trades.length} 筆交易，會覆蓋目前的資料？`)) { mySave(mk, v); drawMy(d); } }
+    try { const v = myNorm(mk, JSON.parse(await e.target.files[0].text())); if (!v) throw 0;
+      if (confirm(`匯入 ${v.trades.length} 筆交易、${v.flows.length} 筆入出金，會覆蓋目前的資料？`)) { mySave(mk, v); drawMy(d); } }
     catch (err) { alert("檔案格式不對"); }
     e.target.value = "";
   };
-  $("my_clear").onclick = () => { if (confirm("清空這個市場的所有模擬交易？")) { mySave(mk, { cash0: my.cash0, trades: [] }); drawMy(d); } };
+  $("my_clear").onclick = () => { if (confirm("清空這個市場的所有模擬交易？（入金紀錄保留）")) { mySave(mk, { flows: my.flows, trades: [] }); drawMy(d); } };
+}
+
+// ───────────── 自動倉：選策略＋入金，依策略淨值自動運作（存在瀏覽器 localStorage） ─────────────
+const autoKey = mk => `stocksim_auto_${mk}`;
+function autoLoad(mk) {
+  try { const v = JSON.parse(localStorage.getItem(autoKey(mk)) || "null"); if (v && Array.isArray(v.plans)) return v; } catch (e) {}
+  return { plans: [] };
+}
+function autoSave(mk, v) { try { localStorage.setItem(autoKey(mk), JSON.stringify(v)); return true; } catch (e) { return false; } }
+
+const todayStr = () => { const t = new Date(); return new Date(t - t.getTimezoneOffset() * 6e4).toISOString().slice(0, 10); };
+// 入金日期 → 用哪一天的收盤淨值換算（入金當天以前一日收盤淨值買入；資料還沒到的日期用最新淨值）
+function navIdx(d, date) {
+  const i = d.dates.findIndex(x => x >= date);
+  return i < 0 ? d.dates.length - 1 : Math.max(0, i - 1);
+}
+function autoBook(d, plan) {
+  const s = d.strategies.find(x => x.key === plan.key);
+  if (!s) return null;
+  const eq = s.equity, last = eq.length - 1;
+  const flows = plan.flows.map(f => ({ ...f, i: navIdx(d, f.date) })).sort((a, b) => a.i - b.i || a.id - b.id);
+  const units = flows.reduce((a, f) => a + f.amt / eq[f.i], 0);
+  const invested = flows.reduce((a, f) => a + f.amt, 0);
+  const value = units * eq[last], i0 = flows.length ? flows[0].i : last;
+  // 每日市值與累計投入（畫圖用）
+  const series = [];
+  let u = 0, inv = 0, k = 0;
+  for (let i = i0; i <= last; i++) {
+    while (k < flows.length && flows[k].i <= i) { u += flows[k].amt / eq[flows[k].i]; inv += flows[k].amt; k++; }
+    series.push([d.dates[i], u * eq[i], inv]);
+  }
+  const ratio = value / (eq[last] / 100 * d.initial_cash);
+  return { s, units, invested, value, pnl: value - invested, ret: invested > 0 ? (value / invested - 1) * 100 : null,
+           navRet: (eq[last] / eq[i0] - 1) * 100, series, ratio };
+}
+
+// 台股小本金：依回測（週動能 60日，2.8 折、零股價差 0.3%），相對 100 萬本金的年化落差
+function twDrag(v) {
+  const pts = [[1e5, 8.9], [2e5, 5.8], [3e5, 3.8], [5e5, 1.9], [1e6, 0]];
+  if (v >= 1e6) return 0;
+  if (v <= pts[0][0]) return pts[0][1];
+  for (let j = 1; j < pts.length; j++) if (v <= pts[j][0]) {
+    const [x0, y0] = pts[j - 1], [x1, y1] = pts[j];
+    return y0 + (y1 - y0) * (v - x0) / (x1 - x0);
+  }
+  return 0;
+}
+
+function autoChart(series) {
+  if (series.length < 2) return "";
+  const W = 600, H = 150, P = 4;
+  const ys = series.flatMap(r => [r[1], r[2]]), lo = Math.min(...ys), hi = Math.max(...ys), span = hi - lo || 1;
+  const x = i => P + i * (W - 2 * P) / (series.length - 1), y = v => H - P - (v - lo) / span * (H - 2 * P);
+  const path = c => series.map((r, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(r[c]).toFixed(1)}`).join("");
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;margin:10px 0 4px">
+    <path d="${path(2)}" fill="none" stroke="var(--bench)" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <path d="${path(1)}" fill="none" stroke="var(--s1)" stroke-width="2"/></svg>
+    <div class="legend"><span><i class="key" style="border-color:var(--s1)"></i>市值</span><span><i class="key dash" style="border-color:var(--bench)"></i>投入本金</span>
+    <span class="muted">${series[0][0]} → ${series[series.length - 1][0]}</span></div>`;
+}
+
+function drawAuto(d) {
+  const mk = state.market, A = autoLoad(mk), cur = d.currency;
+  const opts = d.strategies.map(s => `<option value="${s.key}">${s.label}</option>`).join("");
+  if ($("a_key").dataset.mk !== mk) {
+    $("a_key").innerHTML = opts; $("a_key").dataset.mk = mk;
+    const best = d.strategies.find(s => s.key === "momentum_60"); if (best) $("a_key").value = best.key;
+    $("a_date").value = todayStr(); $("a_amt").value = "";
+  }
+  $("a_add").onclick = () => {
+    const amt = Math.round(+$("a_amt").value || 0);
+    if (amt <= 0) { $("a_msg").textContent = "請填金額"; return; }
+    A.plans.push({ id: Date.now(), key: $("a_key").value, flows: [{ id: Date.now(), date: $("a_date").value || d.last_date, amt }] });
+    $("a_msg").textContent = autoSave(mk, A) ? "已建立 ✓" : "這個瀏覽器無法儲存資料";
+    $("a_amt").value = ""; drawAuto(d);
+  };
+
+  $("autolist").innerHTML = A.plans.map(p => {
+    const b = autoBook(d, p);
+    if (!b) return `<section class="card" data-plan="${p.id}"><h2>策略已停用（${p.key}）</h2>
+      <button class="chip" data-act="del">刪除</button></section>`;
+    const drag = mk === "tw" && p.key !== "benchmark" ? twDrag(b.value) : 0;
+    const hold = b.s.positions.map(x => ({ ...x, q: Math.floor(x.qty * b.ratio), v: x.value * b.ratio })).filter(x => x.q > 0);
+    const cash = b.s.cash * b.ratio;
+    const pend = b.s.pending.map(x => ({ ...x, q: Math.floor(x.qty * b.ratio) })).filter(x => x.q > 0);
+    const fl = [...p.flows].sort((a, c) => c.date.localeCompare(a.date) || c.id - a.id);
+    return `<section class="card" data-plan="${p.id}">
+      <h2><i class="key ${keyCls(p.key)}" style="border-color:${color(p.key)}"></i>${b.s.label}</h2>
+      <div class="mysum">
+        <div><small>投入本金（${cur}）</small><b>${fmtNum(Math.round(b.invested))}</b></div>
+        <div><small>現值</small><b>${fmtNum(Math.round(b.value))}</b></div>
+        <div><small>損益</small><b><span class="${b.pnl > 0 ? "pos" : b.pnl < 0 ? "neg" : ""}">${fmtMoney(b.pnl)}</span></b></div>
+        <div><small>報酬率</small><b>${fmtPct(b.ret)}</b></div>
+        <div><small>策略同期</small><b>${fmtPct(b.navRet)}</b></div>
+        <div><small>現金</small><b>${fmtNum(Math.round(cash))}</b></div>
+      </div>
+      ${drag >= 0.5 ? `<p class="note keep">本金約 ${fmtNum(Math.round(b.value / 1e4))} 萬：零股成本使實際年化約少 ${drag.toFixed(1)} 個百分點（回測估計）。</p>` : ""}
+      ${autoChart(b.series)}
+      <h3>下一個交易日</h3>
+      ${pend.length ? `<div class="scroll"><table><tr><th>股票</th><th>動作</th><th>股數</th><th>參考價</th></tr>` +
+        pend.map(x => `<tr><td>${stock(x.symbol)}</td><td>${x.action}</td><td>${fmtNum(x.q)}</td><td>${fmtNum(x.price)}</td></tr>`).join("") + `</table></div>`
+        : '<p class="muted">不動作</p>'}
+      <h3>持股</h3>
+      ${hold.length ? `<div class="scroll"><table><tr><th>股票</th><th>股數</th><th>現價</th><th>市值</th><th>損益</th></tr>` +
+        hold.map(x => `<tr><td>${stock(x.symbol)}</td><td>${fmtNum(x.q)}</td><td>${fmtNum(x.price)}</td><td>${fmtNum(Math.round(x.v))}</td><td>${fmtPct(x.pnl_pct)}</td></tr>`).join("") + `</table></div>`
+        : '<p class="muted">目前空手</p>'}
+      <h3>入金／出金</h3>
+      <div class="form">
+        <label>金額<input data-f="amt" type="number" min="0" step="1000" inputmode="numeric"></label>
+        <label>日期<input data-f="date" type="date" value="${todayStr()}"></label>
+      </div>
+      <div class="row" style="margin:10px 0 0">
+        <button class="btn" data-act="in">入金</button><button class="chip" data-act="out">出金</button>
+        <span class="muted" data-f="msg"></span>
+      </div>
+      <div class="scroll"><table><tr><th>日期</th><th>類型</th><th>金額</th><th></th></tr>` +
+        fl.map(f => `<tr><td>${f.date}</td><td>${f.amt > 0 ? "入金" : "出金"}</td><td>${fmtNum(Math.abs(f.amt))}</td>
+          <td><button class="linkbtn" data-fdel="${f.id}">刪除</button></td></tr>`).join("") + `</table></div>
+      <div class="row"><button class="chip" data-act="del" style="margin-left:auto">刪除這個自動倉</button></div>
+    </section>`;
+  }).join("") || '<section class="card"><p class="muted">還沒有自動倉</p></section>';
+
+  $("autolist").querySelectorAll("[data-plan]").forEach(card => {
+    const plan = A.plans.find(p => p.id === +card.dataset.plan), q = s => card.querySelector(s);
+    const save = () => { autoSave(mk, A); drawAuto(d); };
+    const flow = sign => {
+      const amt = Math.round(+q('[data-f="amt"]').value || 0), b = autoBook(d, plan);
+      if (amt <= 0) { q('[data-f="msg"]').textContent = "請填金額"; return; }
+      if (sign < 0 && amt > b.value) { q('[data-f="msg"]').textContent = "超過現值"; return; }
+      plan.flows.push({ id: Date.now(), date: q('[data-f="date"]').value || d.last_date, amt: sign * amt }); save();
+    };
+    q('[data-act="del"]').onclick = () => { if (confirm("刪除這個自動倉？")) { A.plans = A.plans.filter(p => p !== plan); save(); } };
+    if (!q('[data-act="in"]')) return;
+    q('[data-act="in"]').onclick = () => flow(1);
+    q('[data-act="out"]').onclick = () => flow(-1);
+    card.querySelectorAll("[data-fdel]").forEach(x => x.onclick = () => {
+      if (plan.flows.length === 1) { alert("至少保留一筆入金；要移除請刪除整個自動倉"); return; }
+      if (confirm("刪除這筆入金／出金？")) { plan.flows = plan.flows.filter(f => f.id !== +x.dataset.fdel); save(); }
+    });
+  });
+
+  $("a_export").onclick = () => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(A, null, 1)], { type: "application/json" }));
+    a.download = `自動倉_${d.name}_${d.last_date}.json`; a.click();
+  };
+  $("a_import").onchange = async e => {
+    try { const v = JSON.parse(await e.target.files[0].text()); if (!Array.isArray(v.plans)) throw 0;
+      if (confirm(`匯入 ${v.plans.length} 個自動倉，會覆蓋目前的資料？`)) { autoSave(mk, v); drawAuto(d); } }
+    catch (err) { alert("檔案格式不對"); }
+    e.target.value = "";
+  };
 }
 
 function fillForm(d, sym, side, qty, px) {
