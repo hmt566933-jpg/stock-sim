@@ -905,12 +905,23 @@ function autoChart(series) {
 // ───────────── 真實持股：把你的持股＋現金對齊到所選策略，產生下一個交易日的買賣單 ─────────────
 const symName = (d, sym) => { const c = sym.replace(/\.TWO?$/, ""), n = (d.names || {})[sym] || (d.quotes[sym] || [])[0] || "";
   return n && n !== sym ? `${c} ${n}` : c; };
-function tradeCost(d, sym, side, v) {
-  const c = d.costs || {};
-  const fee = c.fee_rate > 0 && v > 0 ? Math.max(c.min_fee || 0, v * c.fee_rate * (c.fee_discount ?? 1)) : 0;
-  if (side === "buy") return fee;
-  const etf = c.etf_prefix && sym.startsWith(c.etf_prefix);
-  return fee + v * ((etf ? c.sell_tax_etf : c.sell_tax_stock) || 0);
+// 美股（Firstrade）可按金額買碎股：股數到小數 4 位；台股整數股（整張＋零股）
+const fracMk = d => !(d.costs || {}).lot_size;
+const qFloor = (d, v) => fracMk(d) ? Math.floor(v * 1e4 + 1e-9) / 1e4 : Math.floor(v + 1e-9);
+const fmtQty = (d, v) => fracMk(d) ? Number(v).toLocaleString("zh-TW", { maximumFractionDigits: 4 }) : fmtNum(v);
+// 一筆買賣的估計：台股拆成整張（參考價）與零股（參考價 ±零股價差，同回測），兩筆各自算手續費（各有最低手續費）
+function tradeEst(d, sym, side, q, p) {
+  const c = d.costs || {}, L = c.lot_size || 0, slip = c.odd_lot_slippage || 0;
+  const odd = L ? q % L : 0, whole = q - odd;
+  const etf = c.etf_prefix && sym.startsWith(c.etf_prefix), taxRate = side === "sell" ? (etf ? c.sell_tax_etf : c.sell_tax_stock) || 0 : 0;
+  let value = 0, cost = 0;
+  [[whole, p], [odd, p * (side === "buy" ? 1 + slip : 1 - slip)]].forEach(([n, x]) => {
+    if (n <= 0) return;
+    const v = n * x;
+    value += v;
+    cost += (c.fee_rate > 0 ? Math.max(c.min_fee || 0, v * c.fee_rate * (c.fee_discount ?? 1)) : 0) + v * taxRate;
+  });
+  return { whole, odd, value, cost, px: q > 0 ? value / q : p, cash: side === "buy" ? value + cost : value - cost };
 }
 function realRec(d, plan) {
   const s = d.strategies.find(x => x.key === plan.key);
@@ -930,25 +941,27 @@ function realRec(d, plan) {
     const h = held[sym], have = h ? h.qty : 0, p = px(sym) ?? h?.cost ?? 0;
     const r = { sym, have, p, tgt: 0, side: null, q: 0, why: "" };
     if (!w[sym]) { r.side = "sell"; r.q = have; r.why = sym in sells ? "策略賣出" : "非策略持股"; return r; }
-    r.tgt = p > 0 ? Math.floor(total * w[sym] / p) : 0;
+    r.tgt = p > 0 ? qFloor(d, total * w[sym] / p) : 0;
     const diff = r.tgt - have;
     if (!have) { r.side = "buy"; r.q = r.tgt; r.why = "策略持股"; }
     else if (Math.abs(diff) * p < 0.25 * total * w[sym]) { r.why = "續抱"; }   // 差距不到目標的 1/4 就不動，省手續費
-    else if (diff > 0) { r.side = "buy"; r.q = diff; r.why = "補足"; }
-    else { r.side = "sell"; r.q = -diff; r.why = "減碼"; }
+    else if (diff > 0) { r.side = "buy"; r.q = qFloor(d, diff); r.why = "補足"; }
+    else { r.side = "sell"; r.q = qFloor(d, -diff); r.why = "減碼"; }
     return r;
   });
   // 先賣後買；現金不夠就等比例少買
-  const proceeds = rows.filter(r => r.side === "sell").reduce((a, r) => a + r.q * r.p - tradeCost(d, r.sym, "sell", r.q * r.p), 0);
+  const proceeds = rows.filter(r => r.side === "sell").reduce((a, r) => a + tradeEst(d, r.sym, "sell", r.q, r.p).cash, 0);
   const avail = plan.cash + proceeds;
-  const need = () => rows.filter(r => r.side === "buy").reduce((a, r) => a + r.q * r.p + tradeCost(d, r.sym, "buy", r.q * r.p), 0);
+  const need = () => rows.filter(r => r.side === "buy").reduce((a, r) => a + tradeEst(d, r.sym, "buy", r.q, r.p).cash, 0);
   if (need() > avail && need() > 0) {
     const f = avail / need();
-    rows.filter(r => r.side === "buy").forEach(r => r.q = Math.floor(r.q * f));
-    while (need() > avail) { const r = rows.filter(r => r.side === "buy" && r.q > 0).sort((a, b) => b.q * b.p - a.q * a.p)[0]; if (!r) break; r.q--; }
+    rows.filter(r => r.side === "buy").forEach(r => r.q = qFloor(d, r.q * f));
+    while (need() > avail) { const r = rows.filter(r => r.side === "buy" && r.q > 0).sort((a, b) => b.q * b.p - a.q * a.p)[0]; if (!r) break;
+      r.q = fracMk(d) ? qFloor(d, Math.max(0, r.q - Math.max(1e-4, (need() - avail) / r.p))) : r.q - 1; }
   }
   rows.forEach(r => { if (r.side && r.q <= 0) { r.side = null; if (r.why !== "續抱") r.why = r.have ? "續抱" : "資金不足"; } });
-  const fees = rows.filter(r => r.side).reduce((a, r) => a + tradeCost(d, r.sym, r.side, r.q * r.p), 0);
+  rows.forEach(r => { if (r.side) r.e = tradeEst(d, r.sym, r.side, r.q, r.p); });
+  const fees = rows.filter(r => r.side).reduce((a, r) => a + r.e.cost, 0);
   const after = avail - need();
   const order = { sell: 0, buy: 1, null: 2 };
   rows.sort((a, b) => order[a.side] - order[b.side] || b.q * b.p - a.q * a.p);
@@ -972,47 +985,51 @@ function realCard(d, p) {
     </div>
     <h3>下一個交易日（依 ${d.last_date} 收盤）</h3>
     ${mf ? `<p class="muted" style="margin:0 0 8px">大盤濾網：${mf.on ? "開放進場" : "暫停進場"}（${mf.price} ${mf.on ? "＞" : "＜"} ${mf.ma}日線 ${mf.ma_value}）</p>` : ""}
-    ${acts.length ? `<div class="scroll"><table><tr><th>股票</th><th>動作</th><th>股數</th><th>參考價</th><th>金額</th><th>原因</th></tr>` +
-      acts.map(x => `<tr><td>${symName(d, x.sym)}</td><td>${act(x)}</td><td>${fmtNum(x.q)}</td><td>${fmtNum(x.p)}</td>
-        <td>${fmtNum(Math.round(x.q * x.p))}</td><td>${x.why}</td></tr>`).join("") + `</table></div>`
-      : '<p class="muted">不動作</p>'}
+    ${!acts.length ? '<p class="muted">不動作</p>' : fracMk(d)
+      ? `<div class="scroll"><table><tr><th>股票</th><th>動作</th><th>金額</th><th>股數</th><th>參考價</th><th>原因</th></tr>` +
+        acts.map(x => `<tr><td>${symName(d, x.sym)}</td><td>${act(x)}</td><td>${fmtNum(x.e.value)}</td><td>${fmtQty(d, x.q)}</td>
+          <td>${fmtNum(x.p)}</td><td>${x.why}</td></tr>`).join("") + `</table></div>`
+      : `<div class="scroll"><table><tr><th>股票</th><th>動作</th><th>整張</th><th>零股</th><th>參考價</th><th>估計金額</th><th>原因</th></tr>` +
+        acts.map(x => `<tr><td>${symName(d, x.sym)}</td><td>${act(x)}</td><td>${x.e.whole ? fmtNum(x.e.whole / 1000) + " 張" : "–"}</td>
+          <td>${x.e.odd ? fmtNum(x.e.odd) + " 股" : "–"}</td><td>${fmtNum(x.p)}</td><td>${fmtNum(Math.round(x.e.value))}</td><td>${x.why}</td></tr>`).join("") + `</table></div>`}
     <h3>持股</h3>
     ${p.hold.length ? `<div class="scroll"><table><tr><th>股票</th><th>股數</th><th>成本</th><th>現價</th><th>市值</th><th>損益</th><th>目標股數</th><th></th></tr>` +
       p.hold.map((h, i) => { const x = r.rows.find(z => z.sym === h.sym) || {}, pr = (d.quotes[h.sym] || [])[1];
         return `<tr><td>${symName(d, h.sym)}</td>
-        <td><input class="px-in" data-h="${i}" data-k="qty" type="number" min="0" step="1" inputmode="numeric" value="${h.qty}"></td>
+        <td><input class="px-in" data-h="${i}" data-k="qty" type="number" min="0" step="${fracMk(d) ? "any" : 1}" inputmode="decimal" value="${h.qty}"></td>
         <td><input class="px-in" data-h="${i}" data-k="cost" type="number" min="0" step="0.01" inputmode="decimal" value="${h.cost ?? ""}"></td>
         <td>${fmtNum(pr)}</td><td>${fmtNum(Math.round(h.qty * (pr ?? 0)))}</td>
-        <td>${h.cost && pr ? fmtPct((pr / h.cost - 1) * 100) : "–"}</td><td>${fmtNum(x.tgt ?? 0)}</td>
+        <td>${h.cost && pr ? fmtPct((pr / h.cost - 1) * 100) : "–"}</td><td>${fmtQty(d, x.tgt ?? 0)}</td>
         <td><button class="linkbtn" data-hdel="${i}">刪除</button></td></tr>`; }).join("") + `</table></div>`
       : '<p class="muted">還沒有持股</p>'}
     <div class="form" style="margin-top:10px">
       <label>股票<input data-f="sym" list="a_symlist" placeholder="代號或名稱" autocomplete="off"></label>
-      <label>股數<input data-f="qty" type="number" min="1" step="1" inputmode="numeric"></label>
+      <label>股數<input data-f="qty" type="number" min="0" step="${fracMk(d) ? "any" : 1}" inputmode="decimal"></label>
       <label>成本（選填）<input data-f="cost" type="number" min="0" step="0.01" inputmode="decimal"></label>
     </div>
     <div class="row" style="margin:10px 0 0"><button class="btn" data-act="hadd">加入持股</button> <span class="muted" data-f="msg"></span></div>
-    <p class="note keep">照策略規則機械換算，非投資建議；參考價為最近收盤價，實際以開盤成交為準。</p>
+    <p class="note keep">照策略規則機械換算，非投資建議；參考價為最近收盤價，實際以開盤成交為準。${fracMk(d) ? "按金額下單（碎股）。" : "零股金額已含 ±0.3% 價差估計；整張與零股分兩筆下單。"}</p>
     <div class="row"><button class="chip" data-act="del" style="margin-left:auto">刪除這個自動倉</button></div>
   </section>`;
 }
+const qIn = (d, v) => fracMk(d) ? Math.round((v || 0) * 1e4) / 1e4 : Math.round(v || 0);
 function bindReal(d, card, plan, save) {
   const q = s => card.querySelector(s);
   q('[data-f="cash"]').onchange = e => { plan.cash = Math.max(0, Math.round(+e.target.value || 0)); save(); };
   card.querySelectorAll("[data-h]").forEach(x => x.onchange = () => {
     const h = plan.hold[+x.dataset.h], v = +x.value;
-    if (x.dataset.k === "qty") h.qty = Math.max(0, Math.round(v || 0)); else h.cost = v > 0 ? v : null;
+    if (x.dataset.k === "qty") h.qty = Math.max(0, qIn(d, v)); else h.cost = v > 0 ? v : null;
     plan.hold = plan.hold.filter(z => z.qty > 0); save();
   });
   card.querySelectorAll("[data-hdel]").forEach(x => x.onclick = () => { plan.hold.splice(+x.dataset.hdel, 1); save(); });
   q('[data-act="hadd"]').onclick = () => {
-    const sym = symFromInput(d, q('[data-f="sym"]').value), qty = Math.round(+q('[data-f="qty"]').value || 0), cost = +q('[data-f="cost"]').value;
+    const sym = symFromInput(d, q('[data-f="sym"]').value), qty = qIn(d, +q('[data-f="qty"]').value), cost = +q('[data-f="cost"]').value;
     if (!sym) { q('[data-f="msg"]').textContent = "找不到這檔股票"; return; }
     if (qty <= 0) { q('[data-f="msg"]').textContent = "請填股數"; return; }
     const h = plan.hold.find(z => z.sym === sym);
     if (h) {  // 同一檔再加：合併股數，成本用加權平均
       if (cost > 0 && h.cost) h.cost = +((h.cost * h.qty + cost * qty) / (h.qty + qty)).toFixed(4); else if (cost > 0) h.cost = cost;
-      h.qty += qty;
+      h.qty = qIn(d, h.qty + qty);
     } else plan.hold.push({ sym, qty, cost: cost > 0 ? cost : null });
     save();
   };
