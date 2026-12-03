@@ -288,11 +288,13 @@
     <section class="card">
       <h2>新增自動倉</h2>
       <div class="form">
+        <label>類型<select id="a_type"><option value="sim">模擬（虛擬金額）</option><option value="real">真實持股</option></select></label>
         <label>策略<select id="a_key"></select></label>
-        <label>金額<input id="a_amt" type="number" min="0" step="1000" inputmode="numeric"></label>
-        <label>開始日期<input id="a_date" type="date"></label>
+        <label><span id="a_amtlbl">金額</span><input id="a_amt" type="number" min="0" step="1000" inputmode="numeric"></label>
+        <label id="a_datelbl">開始日期<input id="a_date" type="date"></label>
       </div>
       <div class="row" style="margin:10px 0 0"><button class="btn" id="a_add">建立</button> <span class="muted" id="a_msg"></span></div>
+      <datalist id="a_symlist"></datalist>
       <p class="note">依策略每日淨值換算：入金當天按前一日收盤淨值換成單位數，之後跟著策略自動運作。</p>
     </section>
     <div id="autolist"></div>
@@ -900,6 +902,122 @@ function autoChart(series) {
     <span class="muted">${series[0][0]} → ${series[series.length - 1][0]}</span></div>`;
 }
 
+// ───────────── 真實持股：把你的持股＋現金對齊到所選策略，產生下一個交易日的買賣單 ─────────────
+const symName = (d, sym) => { const c = sym.replace(/\.TWO?$/, ""), n = (d.names || {})[sym] || (d.quotes[sym] || [])[0] || "";
+  return n && n !== sym ? `${c} ${n}` : c; };
+function tradeCost(d, sym, side, v) {
+  const c = d.costs || {};
+  const fee = c.fee_rate > 0 && v > 0 ? Math.max(c.min_fee || 0, v * c.fee_rate * (c.fee_discount ?? 1)) : 0;
+  if (side === "buy") return fee;
+  const etf = c.etf_prefix && sym.startsWith(c.etf_prefix);
+  return fee + v * ((etf ? c.sell_tax_etf : c.sell_tax_stock) || 0);
+}
+function realRec(d, plan) {
+  const s = d.strategies.find(x => x.key === plan.key);
+  if (!s) return null;
+  const px = sym => (d.quotes[sym] || [])[1];
+  // 策略在下一個交易日成交後的目標權重（持股扣掉要賣的＋要買的，除以策略總資產）
+  const E = s.positions.reduce((a, x) => a + x.value, 0) + s.cash;
+  const sells = {}, w = {};
+  s.pending.filter(x => x.action.includes("賣")).forEach(x => sells[x.symbol] = (sells[x.symbol] || 0) + x.qty);
+  s.positions.forEach(x => { const r = x.qty - (sells[x.symbol] || 0); if (r > 0) w[x.symbol] = r * x.price / E; });
+  s.pending.filter(x => x.action.includes("買")).forEach(x => w[x.symbol] = (w[x.symbol] || 0) + x.qty * x.price / E);
+  const held = {};
+  plan.hold.forEach(h => { if (h.qty > 0) held[h.sym] = h; });
+  const hv = Object.values(held).reduce((a, h) => a + h.qty * (px(h.sym) ?? h.cost ?? 0), 0);
+  const total = hv + plan.cash;
+  const rows = [...new Set([...Object.keys(held), ...Object.keys(w)])].map(sym => {
+    const h = held[sym], have = h ? h.qty : 0, p = px(sym) ?? h?.cost ?? 0;
+    const r = { sym, have, p, tgt: 0, side: null, q: 0, why: "" };
+    if (!w[sym]) { r.side = "sell"; r.q = have; r.why = sym in sells ? "策略賣出" : "非策略持股"; return r; }
+    r.tgt = p > 0 ? Math.floor(total * w[sym] / p) : 0;
+    const diff = r.tgt - have;
+    if (!have) { r.side = "buy"; r.q = r.tgt; r.why = "策略持股"; }
+    else if (Math.abs(diff) * p < 0.25 * total * w[sym]) { r.why = "續抱"; }   // 差距不到目標的 1/4 就不動，省手續費
+    else if (diff > 0) { r.side = "buy"; r.q = diff; r.why = "補足"; }
+    else { r.side = "sell"; r.q = -diff; r.why = "減碼"; }
+    return r;
+  });
+  // 先賣後買；現金不夠就等比例少買
+  const proceeds = rows.filter(r => r.side === "sell").reduce((a, r) => a + r.q * r.p - tradeCost(d, r.sym, "sell", r.q * r.p), 0);
+  const avail = plan.cash + proceeds;
+  const need = () => rows.filter(r => r.side === "buy").reduce((a, r) => a + r.q * r.p + tradeCost(d, r.sym, "buy", r.q * r.p), 0);
+  if (need() > avail && need() > 0) {
+    const f = avail / need();
+    rows.filter(r => r.side === "buy").forEach(r => r.q = Math.floor(r.q * f));
+    while (need() > avail) { const r = rows.filter(r => r.side === "buy" && r.q > 0).sort((a, b) => b.q * b.p - a.q * a.p)[0]; if (!r) break; r.q--; }
+  }
+  rows.forEach(r => { if (r.side && r.q <= 0) { r.side = null; if (r.why !== "續抱") r.why = r.have ? "續抱" : "資金不足"; } });
+  const fees = rows.filter(r => r.side).reduce((a, r) => a + tradeCost(d, r.sym, r.side, r.q * r.p), 0);
+  const after = avail - need();
+  const order = { sell: 0, buy: 1, null: 2 };
+  rows.sort((a, b) => order[a.side] - order[b.side] || b.q * b.p - a.q * a.p);
+  return { s, rows, hv, total, fees, after, held };
+}
+
+function realCard(d, p) {
+  const r = realRec(d, p), cur = d.currency;
+  if (!r) return `<section class="card" data-plan="${p.id}"><h2>策略已停用（${p.key}）</h2>
+    <button class="chip" data-act="del">刪除</button></section>`;
+  const mf = d.market_filter, acts = r.rows.filter(x => x.side);
+  const act = x => x.side === "buy" ? '<span class="pos">買進</span>' : x.side === "sell" ? '<span class="neg">賣出</span>' : "續抱";
+  return `<section class="card" data-plan="${p.id}">
+    <h2><i class="key ${keyCls(p.key)}" style="border-color:${color(p.key)}"></i>${r.s.label}　<small class="muted">真實持股</small></h2>
+    <div class="mysum">
+      <div><small>總資產（${cur}）</small><b>${fmtNum(Math.round(r.total))}</b></div>
+      <div><small>持股市值</small><b>${fmtNum(Math.round(r.hv))}</b></div>
+      <div><small>現金</small><input data-f="cash" type="number" min="0" step="1000" inputmode="numeric" value="${p.cash}"></div>
+      <div><small>交易後現金</small><b>${fmtNum(Math.round(r.after))}</b></div>
+      <div><small>預估費用</small><b>${fmtNum(Math.round(r.fees))}</b></div>
+    </div>
+    <h3>下一個交易日（依 ${d.last_date} 收盤）</h3>
+    ${mf ? `<p class="muted" style="margin:0 0 8px">大盤濾網：${mf.on ? "開放進場" : "暫停進場"}（${mf.price} ${mf.on ? "＞" : "＜"} ${mf.ma}日線 ${mf.ma_value}）</p>` : ""}
+    ${acts.length ? `<div class="scroll"><table><tr><th>股票</th><th>動作</th><th>股數</th><th>參考價</th><th>金額</th><th>原因</th></tr>` +
+      acts.map(x => `<tr><td>${symName(d, x.sym)}</td><td>${act(x)}</td><td>${fmtNum(x.q)}</td><td>${fmtNum(x.p)}</td>
+        <td>${fmtNum(Math.round(x.q * x.p))}</td><td>${x.why}</td></tr>`).join("") + `</table></div>`
+      : '<p class="muted">不動作</p>'}
+    <h3>持股</h3>
+    ${p.hold.length ? `<div class="scroll"><table><tr><th>股票</th><th>股數</th><th>成本</th><th>現價</th><th>市值</th><th>損益</th><th>目標股數</th><th></th></tr>` +
+      p.hold.map((h, i) => { const x = r.rows.find(z => z.sym === h.sym) || {}, pr = (d.quotes[h.sym] || [])[1];
+        return `<tr><td>${symName(d, h.sym)}</td>
+        <td><input class="px-in" data-h="${i}" data-k="qty" type="number" min="0" step="1" inputmode="numeric" value="${h.qty}"></td>
+        <td><input class="px-in" data-h="${i}" data-k="cost" type="number" min="0" step="0.01" inputmode="decimal" value="${h.cost ?? ""}"></td>
+        <td>${fmtNum(pr)}</td><td>${fmtNum(Math.round(h.qty * (pr ?? 0)))}</td>
+        <td>${h.cost && pr ? fmtPct((pr / h.cost - 1) * 100) : "–"}</td><td>${fmtNum(x.tgt ?? 0)}</td>
+        <td><button class="linkbtn" data-hdel="${i}">刪除</button></td></tr>`; }).join("") + `</table></div>`
+      : '<p class="muted">還沒有持股</p>'}
+    <div class="form" style="margin-top:10px">
+      <label>股票<input data-f="sym" list="a_symlist" placeholder="代號或名稱" autocomplete="off"></label>
+      <label>股數<input data-f="qty" type="number" min="1" step="1" inputmode="numeric"></label>
+      <label>成本（選填）<input data-f="cost" type="number" min="0" step="0.01" inputmode="decimal"></label>
+    </div>
+    <div class="row" style="margin:10px 0 0"><button class="btn" data-act="hadd">加入持股</button> <span class="muted" data-f="msg"></span></div>
+    <p class="note keep">照策略規則機械換算，非投資建議；參考價為最近收盤價，實際以開盤成交為準。</p>
+    <div class="row"><button class="chip" data-act="del" style="margin-left:auto">刪除這個自動倉</button></div>
+  </section>`;
+}
+function bindReal(d, card, plan, save) {
+  const q = s => card.querySelector(s);
+  q('[data-f="cash"]').onchange = e => { plan.cash = Math.max(0, Math.round(+e.target.value || 0)); save(); };
+  card.querySelectorAll("[data-h]").forEach(x => x.onchange = () => {
+    const h = plan.hold[+x.dataset.h], v = +x.value;
+    if (x.dataset.k === "qty") h.qty = Math.max(0, Math.round(v || 0)); else h.cost = v > 0 ? v : null;
+    plan.hold = plan.hold.filter(z => z.qty > 0); save();
+  });
+  card.querySelectorAll("[data-hdel]").forEach(x => x.onclick = () => { plan.hold.splice(+x.dataset.hdel, 1); save(); });
+  q('[data-act="hadd"]').onclick = () => {
+    const sym = symFromInput(d, q('[data-f="sym"]').value), qty = Math.round(+q('[data-f="qty"]').value || 0), cost = +q('[data-f="cost"]').value;
+    if (!sym) { q('[data-f="msg"]').textContent = "找不到這檔股票"; return; }
+    if (qty <= 0) { q('[data-f="msg"]').textContent = "請填股數"; return; }
+    const h = plan.hold.find(z => z.sym === sym);
+    if (h) {  // 同一檔再加：合併股數，成本用加權平均
+      if (cost > 0 && h.cost) h.cost = +((h.cost * h.qty + cost * qty) / (h.qty + qty)).toFixed(4); else if (cost > 0) h.cost = cost;
+      h.qty += qty;
+    } else plan.hold.push({ sym, qty, cost: cost > 0 ? cost : null });
+    save();
+  };
+}
+
 function drawAuto(d) {
   const mk = state.market, A = autoLoad(mk), cur = d.currency;
   const opts = d.strategies.map(s => `<option value="${s.key}">${s.label}</option>`).join("");
@@ -907,16 +1025,22 @@ function drawAuto(d) {
     $("a_key").innerHTML = opts; $("a_key").dataset.mk = mk;
     const best = d.strategies.find(s => s.key === "momentum_60"); if (best) $("a_key").value = best.key;
     $("a_date").value = todayStr(); $("a_amt").value = "";
+    $("a_symlist").innerHTML = Object.keys(d.quotes || {}).map(s => `<option value="${symName(d, s)}">`).join("");
   }
+  const real = () => $("a_type").value === "real";
+  $("a_type").onchange = () => { $("a_amtlbl").textContent = real() ? "可用現金" : "金額"; $("a_datelbl").style.display = real() ? "none" : ""; };
+  $("a_type").onchange();
   $("a_add").onclick = () => {
     const amt = Math.round(+$("a_amt").value || 0);
-    if (amt <= 0) { $("a_msg").textContent = "請填金額"; return; }
-    A.plans.push({ id: Date.now(), key: $("a_key").value, flows: [{ id: Date.now(), date: $("a_date").value || d.last_date, amt }] });
+    if (real()) A.plans.push({ id: Date.now(), type: "real", key: $("a_key").value, cash: Math.max(0, amt), hold: [] });
+    else if (amt <= 0) { $("a_msg").textContent = "請填金額"; return; }
+    else A.plans.push({ id: Date.now(), key: $("a_key").value, flows: [{ id: Date.now(), date: $("a_date").value || d.last_date, amt }] });
     $("a_msg").textContent = autoSave(mk, A) ? "已建立 ✓" : "這個瀏覽器無法儲存資料";
     $("a_amt").value = ""; drawAuto(d);
   };
 
   $("autolist").innerHTML = A.plans.map(p => {
+    if (p.type === "real") return realCard(d, p);
     const b = autoBook(d, p);
     if (!b) return `<section class="card" data-plan="${p.id}"><h2>策略已停用（${p.key}）</h2>
       <button class="chip" data-act="del">刪除</button></section>`;
@@ -971,6 +1095,7 @@ function drawAuto(d) {
       plan.flows.push({ id: Date.now(), date: q('[data-f="date"]').value || d.last_date, amt: sign * amt }); save();
     };
     q('[data-act="del"]').onclick = () => { if (confirm("刪除這個自動倉？")) { A.plans = A.plans.filter(p => p !== plan); save(); } };
+    if (plan.type === "real") { if (q('[data-f="cash"]')) bindReal(d, card, plan, save); return; }
     if (!q('[data-act="in"]')) return;
     q('[data-act="in"]').onclick = () => flow(1);
     q('[data-act="out"]').onclick = () => flow(-1);
