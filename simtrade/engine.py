@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from .broker import Account, Costs
+from . import tradecal
 from .strategies import Strategy
 
 
@@ -32,6 +33,7 @@ def run(strategy: Strategy, wide: dict[str, pd.DataFrame], eligible: pd.DataFram
     sl, tp = getattr(strategy, "stop_loss", None), getattr(strategy, "take_profit", None)
     banned: set[str] = set()
     dates = close.index
+    week_end = tradecal.period_ends(dates, "W").to_numpy()
 
     for i, dt in enumerate(dates):
         if execution == "next_open":
@@ -47,8 +49,8 @@ def run(strategy: Strategy, wide: dict[str, pd.DataFrame], eligible: pd.DataFram
         target = {cols[j]: float(row[j]) for j in np.flatnonzero(row > 0)}
         if eng_exits and i > 0:
             banned &= set(target)  # 跟隨的策略不再持有時解除封鎖
-            if dates[i - 1].dayofweek == 4:
-                banned.clear()     # 每週五重新選策略後解除封鎖，避免長期持有的股票被停損後永遠買不回來
+            if week_end[i - 1]:
+                banned.clear()     # 每週最後一個交易日重新選策略後解除封鎖，避免長期持有的股票被停損後永遠買不回來
             prev = close.iloc[i - 1]
             for sym, q in acct.shares.items():
                 c = prev[sym]

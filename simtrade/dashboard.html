@@ -220,7 +220,7 @@
 
   <div data-page="hold">
     <section class="card">
-      <h2>各策略持倉與下一個交易日動作</h2>
+      <h2 id="holdhead">各策略持倉與下一個交易日動作</h2>
       <p class="note" style="margin:0 0 6px" id="exitnote"></p>
       <div id="detail"></div>
     </section>
@@ -293,7 +293,7 @@ function render() {
   // 分頁：先切換顯示，再畫圖（隱藏中的圖表量不到寬度）
   document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-selected", String(b.dataset.tab === state.tab)));
   document.querySelectorAll("[data-page]").forEach(p => p.hidden = p.dataset.page !== state.tab);
-  $("meta").textContent = `${d.name}｜資料至 ${d.last_date}｜更新於 ${d.updated_at}（台北）｜股票池 ${fmtNum(d.universe_size)} 檔，今日可交易 ${fmtNum(d.eligible_today)} 檔｜每個策略最多持有 ${d.max_positions} 檔，起始資金 ${fmtNum(d.initial_cash)} ${d.currency}`;
+  $("meta").textContent = `${d.name}｜資料至 ${d.last_date}${d.next_date ? `｜${ndTxt(d)}` : ""}｜更新於 ${d.updated_at}（台北）｜股票池 ${fmtNum(d.universe_size)} 檔，今日可交易 ${fmtNum(d.eligible_today)} 檔｜每個策略最多持有 ${d.max_positions} 檔，起始資金 ${fmtNum(d.initial_cash)} ${d.currency}`;
   seg($("mkt"), Object.keys(DATA).map(k => [DATA[k].name, k]), state.market, v => { state.market = v; state.week = null; render(); });
   drawWeekly(d);
   drawFilter(d);
@@ -423,6 +423,8 @@ function shortLabel(s) { const t = s.replace(/（.*?）/g, "").trim(); return t.
 function niceStep(raw) { const p = Math.pow(10, Math.floor(Math.log10(raw))); const f = raw / p; return (f < 1.5 ? 1 : f < 3.5 ? 2 : f < 7.5 ? 5 : 10) * p; }
 
 const md = s => s.slice(5).replace("-", "/");
+const mdw = s => s ? `${md(s)}（${"日一二三四五六"[new Date(s + "T00:00:00").getDay()]}）` : "";
+const ndTxt = d => d.next_date ? `下一交易日 ${mdw(d.next_date)}` : "下一個交易日";
 const fmtMoney = v => (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(Math.round(v)).toLocaleString("zh-TW");
 
 function drawWeekly(d) {
@@ -487,20 +489,21 @@ function drawWeekly(d) {
   });
   const lastDone = [...weeks].reverse().find(w => w.done) || weeks[last];
   const nextMon = new Date(new Date(lastDone.start).getTime() + 7 * 864e5).toISOString().slice(0, 10);
-  $("wfhead").textContent = `下週展望（${md(nextMon)} 起）`;
-  $("wfcst").innerHTML = `<tr><th>策略</th><th>上漲機率</th><th>中位數</th><th>預估損益</th><th>常見範圍</th><th>過去命中</th><th>週一動作</th></tr>` +
+  $("wfhead").textContent = d.next_week ? `下週展望（${md(d.next_week[0])}–${md(d.next_week[1])}）` : `下週展望（${md(nextMon)} 起）`;
+  $("wfcst").innerHTML = `<tr><th>策略</th><th>上漲機率</th><th>中位數</th><th>預估損益</th><th>常見範圍</th><th>過去命中</th><th>${d.next_date ? mdw(d.next_date) + " 動作" : "週一動作"}</th></tr>` +
     fc.map(r => `<tr><td><i class="key ${keyCls(r.s.key)}" style="border-color:${color(r.s.key)}"></i>${r.s.label}</td>
       <td>${r.up.toFixed(0)}%</td><td>${fmtPct(r.med)}</td><td><span class="${r.money > 0 ? "pos" : r.money < 0 ? "neg" : ""}">${fmtMoney(r.money)}</span></td>
       <td>${r.lo.toFixed(1)}% ~ ${r.hi > 0 ? "+" : ""}${r.hi.toFixed(1)}%</td>
       <td>${r.acc.hit_rate == null ? "–" : r.acc.hit_rate.toFixed(0) + "%"}</td>
       <td>${r.buys.length || r.sells.length ? `買 ${r.buys.length}／賣 ${r.sells.length}` : "不動"}</td></tr>`).join("");
-  $("wplan").innerHTML = fc.filter(r => r.buys.length || r.sells.length).map(r =>
-    `<details><summary>${r.s.label}：下個交易日 買 ${r.buys.length} 檔、賣 ${r.sells.length} 檔</summary>
+  $("wplan").innerHTML = (d.week_done === false ? `<p style="margin:10px 0 0"><span class="pill">本週換股：${mdw(d.rebalance_decide)} 收盤後產生，${mdw(d.next_week[0])} 開盤成交</span></p>` : "") +
+    fc.filter(r => r.buys.length || r.sells.length).map(r =>
+    `<details><summary>${r.s.label}：${ndTxt(d)} 買 ${r.buys.length} 檔、賣 ${r.sells.length} 檔</summary>
       <div class="scroll"><table><tr><th>動作</th><th>股票</th><th>股數</th><th>參考價</th><th>約當金額</th></tr>` +
       [...r.sells, ...r.buys].map(p => `<tr><td>${p.action}</td><td>${stock(p.symbol)}</td><td>${p.qty != null ? fmtNum(p.qty) : "–"}</td>
         <td>${p.price != null ? fmtNum(p.price) : "–"}</td><td>${p.qty != null ? fmtNum(Math.round(p.qty * p.price)) : "–"}</td></tr>`).join("") +
       `</table></div></details>`).join("") +
-    `<p class="note">「常見範圍」＝過去 80% 的週落在這個區間；「預估損益」＝目前資金 × 中位數週報酬；「過去命中」＝近 26 週猜對漲跌方向的比例。週一動作是依最新收盤訊號，週一開盤執行；股數以最新收盤價估算，實際依開盤價成交。</p>`;
+    `<p class="note">「常見範圍」＝過去 80% 的週落在這個區間；「預估損益」＝目前資金 × 中位數週報酬；「過去命中」＝近 26 週猜對漲跌方向的比例。動作欄＝依最新收盤訊號，下一交易日開盤執行（週動能類只在每週最後一個交易日收盤後換股）；股數以最新收盤價估算，實際依開盤價成交。</p>`;
 
   // 展望準確度：每一週都只用那週之前的資料估計，再跟實際比
   const acc = d.strategies.filter(s => s.forecast && s.forecast.accuracy.weeks);
@@ -951,7 +954,7 @@ function drawAcct(d) {
       </div>
       ${drag >= 0.5 ? `<p class="note keep">本金約 ${fmtNum(Math.round(b.value / 1e4))} 萬：零股成本使實際年化約少 ${drag.toFixed(1)} 個百分點（回測估計）。</p>` : ""}
       ${autoChart(b.series)}
-      <h3>下一個交易日</h3>
+      <h3>${ndTxt(d)}</h3>
       ${pend.length ? `<div class="scroll"><table><tr><th>股票</th><th>動作</th><th>股數</th><th>參考價</th></tr>` +
         pend.map(x => `<tr><td>${symName(d, x.symbol)}</td><td>${x.action}</td><td>${fmtQty(d, x.q)}</td><td>${fmtNum(x.price)}</td></tr>`).join("") + `</table></div>`
         : '<p class="muted">不動作</p>'}
@@ -989,7 +992,7 @@ function drawAcct(d) {
       </div>
       ${setting}
     </section>
-    ${s ? `<section class="card"><h2>建議單（依 ${d.last_date} 收盤，下一個交易日）</h2>
+    ${s ? `<section class="card"><h2>建議單（依 ${mdw(d.last_date)} 收盤，${ndTxt(d)}）</h2>
       ${mf ? `<p class="muted" style="margin:0 0 8px">大盤濾網：${mf.on ? "開放進場" : "暫停進場"}（${mf.price} ${mf.on ? "＞" : "＜"} ${mf.ma}日線 ${mf.ma_value}）</p>` : ""}
       ${acts.length ? `<div class="scroll"><table><tr><th>股票</th><th>動作</th><th>股數</th><th>成交價</th><th>金額</th><th>原因</th><th></th></tr>` +
         acts.map((x, i) => `<tr><td>${symName(d, x.sym)}</td><td>${sideTxt(x)}</td>
@@ -1144,6 +1147,7 @@ function drawDetail(d) {
   $("exitnote").textContent = [ex.max_hold_days && `最多持有 ${ex.max_hold_days} 個交易日`,
     ex.stop_loss && `停損 ${Math.round(ex.stop_loss * 100)}%`, ex.take_profit && `停利 ${Math.round(ex.take_profit * 100)}%`]
     .filter(Boolean).join("、") + (ex.max_hold_days ? "（週動能輪動為每週換股）" : "");
+  $("holdhead").textContent = `各策略持倉與${ndTxt(d)}動作`;
   $("detail").innerHTML = d.strategies.map(s => {
     const pend = s.pending.length ? s.pending.map(p => `<span class="pill">${p.action} ${stock(p.symbol)}${p.qty ? ` ${fmtNum(p.qty)} 股` : ""}</span>`).join("") : '<span class="muted">不動作</span>';
     const pos = s.positions.length ? `<div class="scroll"><table><tr><th>股票</th><th>股數</th><th>均價</th><th>現價</th><th>市值</th><th>損益</th></tr>` +
@@ -1153,7 +1157,7 @@ function drawDetail(d) {
       s.recent_trades.map(t => `<tr><td>${t.date}</td><td>${stock(t.symbol)}</td><td>${t.side}</td><td>${fmtNum(t.qty)}</td><td>${fmtNum(t.price)}</td><td>${t.pnl == null ? "–" : fmtNum(t.pnl)}</td></tr>`).join("") +
       `</table></div>` : "";
     return `<details><summary><i class="key ${keyCls(s.key)}" style="border-color:${color(s.key)}"></i>${s.label}</summary>
-      <p>下一個交易日：${pend}</p>
+      <p>${ndTxt(d)}：${pend}</p>
       <p class="muted">總資產 <b style="color:var(--text-primary)">${fmtNum(Math.round(s.equity[s.equity.length - 1] / 100 * d.initial_cash))}</b> ${d.currency}
         （報酬 ${fmtPct(s.stats.total_return)}）｜其中現金 ${fmtNum(Math.round(s.cash))}、持股 ${fmtNum(Math.round(s.positions.reduce((a, p) => a + p.value, 0)))}</p>${pos}
       ${tr ? '<p class="muted" style="margin-top:12px">最近交易</p>' + tr : ""}</details>`;

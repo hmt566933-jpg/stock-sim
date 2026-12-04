@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import pandas as pd
 
-from . import forecast
+from . import forecast, tradecal
 
 
 def build_weights(results: dict[str, dict], index: pd.DatetimeIndex, pick: str = "med",
                   exclude: tuple = ()) -> tuple[pd.DataFrame, list[dict]]:
     """results：{策略代碼: {"label", "equity", "weights"}}。回傳（每日權重, 每週選擇紀錄）。"""
-    periods = pd.Series(index.to_period("W-FRI"), index=index)
-    week_ends = index[(periods != periods.shift(-1)).to_numpy()]
+    ends = tradecal.period_ends(index, "W")
+    week_ends = index[ends.to_numpy()]
+    if not ends.iloc[-1]:
+        week_ends = week_ends.append(index[-1:])  # 進行中的一週：最後一天當作暫時的週末（只用來排日期）
     # 各策略每週報酬
     weekly = {}
     for k, r in results.items():
@@ -53,7 +55,7 @@ def build_weights(results: dict[str, dict], index: pd.DatetimeIndex, pick: str =
     if scores:
         best = max(scores, key=lambda k: scores[k])
         last_end = week_ends[-1]
-        if last_end.dayofweek == 4:  # 這週已結束（週五收盤）才換策略
+        if ends.iloc[-1]:  # 這週已結束（該週最後一個交易日收盤）才換策略
             out.loc[last_end] = results[best]["weights"].loc[last_end].to_numpy()
         log.append(dict(week="下週", pick=results[best]["label"], key=best, score=round(scores[best][0], 2)))
     return out, log

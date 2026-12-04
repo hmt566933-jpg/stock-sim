@@ -241,6 +241,37 @@ def test_full_pipeline(tmp=Path(__file__).resolve().parent / "_out"):
     assert "/*__DATA__*/null" not in html
 
 
+def test_week_end_calendar():
+    """資料最後一天只有在這週真的結束時才算週末（週間不會算出假換股單）；休市日會讓週四變成週末。"""
+    from simtrade import tradecal
+    tradecal.set_holidays([])
+    idx = pd.bdate_range("2026-11-30", "2026-12-03")            # 週一～週四
+    assert not tradecal.period_ends(idx).iloc[-1]
+    assert tradecal.period_ends(pd.bdate_range("2026-11-30", "2026-12-04")).iloc[-1]
+    tradecal.set_holidays(["2026-12-25"])                       # 週五休市
+    assert tradecal.period_ends(pd.bdate_range("2026-12-21", "2026-12-24")).iloc[-1]
+    sc = tradecal.schedule("2026-12-24")
+    assert sc["week_done"] and sc["next_date"] == "2026-12-28" and sc["next_week"] == ["2026-12-28", "2027-01-01"]
+    tradecal.set_holidays(["2027-01-01"])
+    sc = tradecal.schedule("2026-12-29")
+    assert not sc["week_done"] and sc["rebalance_decide"] == "2026-12-31" and sc["next_week"] == ["2027-01-04", "2027-01-08"]
+    tradecal.set_holidays([])
+
+
+def test_momentum_no_midweek_rebalance():
+    """週動能：資料停在週間時，最後一天沿用上週的持股，不會出現新的換股。"""
+    from simtrade import tradecal
+    from simtrade.data import to_wide
+    tradecal.set_holidays([])
+    long = fake_long([f"S{i}" for i in range(12)], start="2024-01-01", days=200)
+    wide = to_wide(long)
+    while wide["close"].index[-1].dayofweek != 2:               # 截到週三
+        wide = {k: v.iloc[:-1] for k, v in wide.items()}
+    elig = pd.DataFrame(True, index=wide["close"].index, columns=wide["close"].columns)
+    w = strategies.Momentum(max_positions=3, lookback=20, freq="W").target_weights(wide, elig)
+    assert (w.iloc[-1] == w.iloc[-2]).all() and (w.iloc[-2] == w.iloc[-3]).all()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

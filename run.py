@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from simtrade import analysis, data, engine, follow, forecast, metrics, regime, strategies, universe
+from simtrade import analysis, data, engine, follow, forecast, metrics, regime, strategies, tradecal, universe
 from simtrade.broker import Costs
 
 ROOT = Path(__file__).resolve().parent
@@ -29,6 +29,7 @@ TRADE_WEEKS = 12
 def run_market(key: str, cfg: dict, offline: bool = False, long: pd.DataFrame | None = None,
                names: dict | None = None) -> dict:
     m = cfg["markets"][key]
+    tradecal.set_holidays(m.get("holidays", []))
     if names is None:
         names = (universe.cached(key) if offline else
                  universe.get(key, m["universe"], extra=[m["benchmark"]]))
@@ -153,6 +154,7 @@ def run_market(key: str, cfg: dict, offline: bool = False, long: pd.DataFrame | 
         sizing_views=views,
         market=key, name=m["name"], currency=m["currency"], initial_cash=m["initial_cash"],
         start=str(wide["close"].index[0].date()), last_date=str(wide["close"].index[-1].date()),
+        **tradecal.schedule(wide["close"].index[-1]),  # 下一交易日、這週是否結束、下次換股決定日、下週交易日
         updated_at=datetime.now(TPE).strftime("%Y-%m-%d %H:%M"),
         dates=[str(d.date()) for d in wide["close"].index],
         universe_size=int(wide["close"].shape[1]), eligible_today=int(elig.iloc[-1].sum()),
@@ -183,8 +185,8 @@ def weekly(eq: pd.Series, initial: float, n: int = 52) -> tuple[list[dict], list
         weeks.append(dict(start=str(g.index[0].date()), end=str(g.index[-1].date()), done=True))
         rows.append(dict(pnl=round(last - prev, 2), ret=round((last / prev - 1) * 100, 2) if prev else 0.0))
         prev = last
-    if weeks:  # 最後一週如果還沒到週五，標示為進行中
-        weeks[-1]["done"] = eq.index[-1].dayofweek == 4
+    if weeks:  # 最後一週如果還沒到該週最後一個交易日，標示為進行中
+        weeks[-1]["done"] = tradecal.period_done(eq.index[-1], "W")
     return weeks[-n:], rows[-n:]
 
 
@@ -200,8 +202,7 @@ def _bull_state(bench: pd.Series, ma: int) -> pd.Series:
     line = b.rolling(ma, min_periods=ma).mean()
     state = (b > line) | line.isna()  # 年線還算不出來的初期視為牛市
     # 只在每週最後一個交易日切換，避免大盤在年線附近來回時天天換股
-    per = pd.Series(state.index.to_period("W"), index=state.index)
-    week_end = (per != per.shift(-1))
+    week_end = tradecal.period_ends(state.index, "W")
     return state.where(week_end).ffill().fillna(True).astype(bool)
 
 

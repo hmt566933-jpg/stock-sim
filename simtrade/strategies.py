@@ -13,6 +13,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from . import tradecal
+
 
 # ───────────────────────── 通用選股器 ─────────────────────────
 
@@ -272,8 +274,8 @@ class Momentum(Strategy):
         c = wide["close"]
         ret = (c / c.shift(self.p("lookback", 20)) - 1).where(eligible)
         ok = self.market_ok(c)
-        period = pd.Series(c.index.to_period(self.p("freq", "W")), index=c.index)
-        last_day = (period != period.shift(-1)).to_numpy()
+        # 每期最後一個交易日換股；資料最後一天要等這週（月）真的結束才算，週間不會算出假換股單
+        last_day = tradecal.period_ends(c.index, self.p("freq", "W")).to_numpy()
         w = pd.DataFrame(np.nan, index=c.index, columns=c.columns)
         for dt in c.index[last_day]:
             r = ret.loc[dt].dropna()
